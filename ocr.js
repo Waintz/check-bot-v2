@@ -129,7 +129,7 @@ async function sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs) {
   }
 }
 
-async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 4500, userTag = "") {
+async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 12000, userTag = "") {
   const startIdx = getNextKeyStartIndex();
   let lastErr;
 
@@ -141,15 +141,17 @@ async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 4500, 
       return await sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs);
     } catch (err) {
       lastErr = err;
+      const isKeyIssue = isKeyLimitOrAuthError(err.message);
       const hasNextKey = attempt + 1 < OCR_KEYS.length;
-      if (hasNextKey) {
-        const reason = isKeyLimitOrAuthError(err.message) ? "ліміт/ключ" : "збій";
+
+      if (hasNextKey && isKeyIssue) {
         logger.warn(
           userTag,
-          `OCR ключ #${keyIdx + 1} (${reason}: ${err.message}) -> перемикаю на ключ #${((keyIdx + 1) % OCR_KEYS.length) + 1}`
+          `OCR ключ #${keyIdx + 1} (ліміт/ключ: ${err.message}) -> перемикаю на ключ #${((keyIdx + 1) % OCR_KEYS.length) + 1}`
         );
         continue;
       }
+      break;
     }
   }
 
@@ -390,7 +392,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   let usedE1 = false;
 
   try {
-    text = await recognizeViaOcrSpace(imgBuf, "2", 4500, userTag);
+    text = await recognizeViaOcrSpace(imgBuf, "2", 12000, userTag);
     parsed = parseReceipt(text);
   } catch (err) {
     ocrErrors.push(`E2: ${err.message}`);
@@ -400,7 +402,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   if (!parsed.code || parsed.bank === "unknown") {
     usedE1 = true;
     try {
-      const textE1 = await recognizeViaOcrSpace(imgBuf, "1", 4500, userTag);
+      const textE1 = await recognizeViaOcrSpace(imgBuf, "1", 12000, userTag);
       const parsedE1 = parseReceipt(textE1);
       const parsedBoth = parseReceipt(`${text}\n${textE1}`);
 
@@ -452,7 +454,7 @@ export async function recognizeReceiptFromPhotoHighRes(rawBuffer, prevCode, user
   let parsed = { code: null, bank: "unknown", amount: null };
 
   try {
-    const text = await recognizeViaOcrSpace(imgBuf, "1", 3500, userTag);
+    const text = await recognizeViaOcrSpace(imgBuf, "1", 10000, userTag);
     parsed = parseReceipt(text);
   } catch (err) {
     ocrErrors.push(`HR-E1: ${err.message}`);

@@ -11,6 +11,7 @@ const PB_FIND_URL = "https://privatbank.ua/pb/ajax/find-document";
 const HEADLESS = process.env.HEADLESS !== "false";
 const BROWSER_CHANNEL = (process.env.BROWSER_CHANNEL || "").trim();
 const CHROMIUM_PATH = (process.env.CHROMIUM_PATH || "").trim();
+const PAGE_TIMEOUT_MS = Number(process.env.CHECK_GOV_TIMEOUT_MS || 15000);
 const KEEPALIVE_INTERVAL_MS = Number(process.env.KEEPALIVE_INTERVAL_MS || 2 * 60 * 1000);
 
 const FALLBACK_BANKS = [
@@ -71,6 +72,9 @@ async function launchBrowser() {
     "--disable-extensions",
     "--disable-background-networking",
     "--disable-sync",
+    "--disable-gpu",
+    "--renderer-process-limit=1",
+    "--js-flags=--max-old-space-size=256",
   ];
 
   if (CHROMIUM_PATH) {
@@ -148,12 +152,12 @@ async function getPage() {
   });
 
   page = await context.newPage();
-  page.setDefaultTimeout(7000);
-  await page.goto(CHECK_URL, { waitUntil: "domcontentloaded", timeout: 7000 });
+  page.setDefaultTimeout(PAGE_TIMEOUT_MS);
+  await page.goto(CHECK_URL, { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT_MS });
   await page.waitForFunction(
     () => window.grecaptcha && window.grecaptcha.execute,
     null,
-    { timeout: 7000 }
+    { timeout: PAGE_TIMEOUT_MS }
   );
   logger.info("BROWSER", "Сторінка check.gov.ua відкрита, reCAPTCHA готова");
   return { pg: page, reconnected: true };
@@ -201,10 +205,10 @@ async function getPrivatPage() {
   });
 
   pbPage = await context.newPage();
-  pbPage.setDefaultTimeout(7000);
+  pbPage.setDefaultTimeout(PAGE_TIMEOUT_MS);
   await pbPage.goto(PB_CHECK_URL, {
     waitUntil: "domcontentloaded",
-    timeout: 7000,
+    timeout: PAGE_TIMEOUT_MS,
   });
   await pbPage.waitForTimeout(300);
   logger.info("BROWSER", "Сторінка privatbank.ua/check готова");
@@ -317,6 +321,7 @@ async function callCheckGovApi(company, code, userTag = "") {
             const token = await window.grecaptcha.execute(siteKey, {
               action: "submit",
             });
+            if (!token) throw new Error("Empty reCAPTCHA token");
             const r = await fetch(url, {
               method: "POST",
               headers: {
