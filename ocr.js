@@ -4,10 +4,7 @@ import { logger } from "./logger.js";
 
 sharp.concurrency(1);
 
-const DEFAULT_OCR_KEYS = [
-  "K8302382923547488957",
-  "K8119104104623888957"
-];
+const DEFAULT_OCR_KEYS = ["K8302382923547488957", "K8119104104623888957"];
 
 const envKeys = (process.env.OCR_SPACE_API_KEY || "")
   .split(",")
@@ -51,7 +48,9 @@ const CYR_TO_LAT = {
 };
 
 function translitCyrToLat(str) {
-  return str.toUpperCase().replace(/[АВЕІКМНОРСТХЗЧ]/g, (ch) => CYR_TO_LAT[ch] || ch);
+  return str
+    .toUpperCase()
+    .replace(/[АВЕІКМНОРСТХЗЧ]/g, (ch) => CYR_TO_LAT[ch] || ch);
 }
 
 function luhnValid(num) {
@@ -72,19 +71,19 @@ function luhnValid(num) {
 async function prepareForOcrSpace(inputBuffer) {
   return sharp(inputBuffer)
     .rotate()
-    .resize({ width: 1200, withoutEnlargement: true })
-    .jpeg({ quality: 85, mozjpeg: false })
+    .resize({ width: 1350, withoutEnlargement: true })
+    .jpeg({ quality: 88, mozjpeg: false })
     .toBuffer();
 }
 
 async function prepareHighContrast(inputBuffer) {
   return sharp(inputBuffer)
     .rotate()
-    .resize({ width: 1450, withoutEnlargement: false })
+    .resize({ width: 1800, withoutEnlargement: false })
     .grayscale()
     .normalize()
-    .sharpen()
-    .jpeg({ quality: 90, mozjpeg: false })
+    .sharpen({ sigma: 1.2 })
+    .jpeg({ quality: 92, mozjpeg: false })
     .toBuffer();
 }
 
@@ -99,7 +98,11 @@ async function sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs) {
     form.append("language", "eng");
     form.append("isOverlayRequired", "false");
     form.append("scale", "true");
-    form.append("file", new Blob([jpegBuffer], { type: "image/jpeg" }), "receipt.jpg");
+    form.append(
+      "file",
+      new Blob([jpegBuffer], { type: "image/jpeg" }),
+      "receipt.jpg"
+    );
 
     const res = await fetch("https://api.ocr.space/parse/image", {
       method: "POST",
@@ -129,7 +132,12 @@ async function sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs) {
   }
 }
 
-async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 12000, userTag = "") {
+async function recognizeViaOcrSpace(
+  jpegBuffer,
+  engine = "2",
+  timeoutMs = 12000,
+  userTag = ""
+) {
   const startIdx = getNextKeyStartIndex();
   let lastErr;
 
@@ -147,7 +155,9 @@ async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 12000,
       if (hasNextKey && isKeyIssue) {
         logger.warn(
           userTag,
-          `OCR ключ #${keyIdx + 1} (ліміт/ключ: ${err.message}) -> перемикаю на ключ #${((keyIdx + 1) % OCR_KEYS.length) + 1}`
+          `OCR ключ #${keyIdx + 1} (ліміт/ключ: ${
+            err.message
+          }) -> перемикаю на ключ #${((keyIdx + 1) % OCR_KEYS.length) + 1}`
         );
         continue;
       }
@@ -160,15 +170,38 @@ async function recognizeViaOcrSpace(jpegBuffer, engine = "2", timeoutMs = 12000,
 
 function isFakeWordCode(clean) {
   if (!/\d/.test(clean)) return true;
-  if (/^(MONOBANK|UNIVERSAL|PRIVATBANK|ABANK|RECEIPT|KVYTANTSIIA)/i.test(clean)) {
+  if (
+    /^(MONOBANK|UNIVERSAL|PRIVATBANK|ABANK|RECEIPT|KVYTANTSIIA)/i.test(clean)
+  ) {
     return true;
   }
   return false;
 }
 
-function normalizeCodeCandidate(raw) {
+function fixMostlyNumericCode(clean) {
+  if (clean.startsWith("P24")) return clean;
+  if (clean.length !== 16) return clean;
+  const digitCount = (clean.match(/\d/g) || []).length;
+  // Если в 16-символьном коде >= 13 цифр (как в А-Банке: 2526-4187-8151-0420), исправляем OCR-путаницу букв/цифр
+  if (digitCount >= 13) {
+    return clean
+      .replace(/O/g, "0")
+      .replace(/D/g, "0")
+      .replace(/Q/g, "0")
+      .replace(/I/g, "1")
+      .replace(/L/g, "1")
+      .replace(/Z/g, "2")
+      .replace(/S/g, "5")
+      .replace(/B/g, "8");
+  }
+  return clean;
+}
+
+function normalizeCodeCandidate(raw, { allowGroupedDigits = false } = {}) {
   if (!raw) return null;
-  const clean = translitCyrToLat(raw).replace(/[^A-Z0-9]/g, "");
+  const hadGroupSeparators = /[\s\-–—−]/.test(raw.trim());
+  const rawClean = translitCyrToLat(raw).replace(/[^A-Z0-9]/g, "");
+  const clean = fixMostlyNumericCode(rawClean);
 
   if (/^P24[A-Z0-9]{13,19}$/.test(clean) && /\d/.test(clean)) {
     return clean;
@@ -180,7 +213,16 @@ function normalizeCodeCandidate(raw) {
   }
 
   if (/^\d{14,20}$/.test(clean)) {
-    if (clean.length >= 15 && luhnValid(clean)) return null;
+    // Номер банковской карты (16 цифр подряд без дефисов) отсекаем по алгоритму Луна,
+    // но сгруппированный код квитанции вида XXXX-XXXX-XXXX-XXXX не отбрасываем
+    if (
+      !hadGroupSeparators &&
+      !allowGroupedDigits &&
+      clean.length >= 15 &&
+      luhnValid(clean)
+    ) {
+      return null;
+    }
     return clean;
   }
 
@@ -188,34 +230,53 @@ function normalizeCodeCandidate(raw) {
 }
 
 export function extractReceiptCode(text) {
-  const cleaned = text.replace(/N\s*[º°]/gi, "№").replace(/\s+/g, " ");
+  const cleaned = text
+    .replace(/Nº|N\s*[º°]/gi, "№")
+    .replace(/[–—−]/g, "-")
+    .replace(/\s+/g, " ");
 
-  const p24Match = cleaned.match(/(?:^|[^A-Z0-9])(P24[A-Z0-9]{13,19})(?:[^A-Z0-9]|$)/i);
+  const p24Match = cleaned.match(
+    /(?:^|[^A-Z0-9])(P24[A-Z0-9]{13,19})(?:[^A-Z0-9]|$)/i
+  );
   if (p24Match?.[1]) {
     const code = normalizeCodeCandidate(p24Match[1]);
     if (code) return code;
   }
 
+  // 1. Поиск после слова "Квитанція №" / "Чек №" (в т.ч. если кириллица частично искажена OCR как Kвитанцiя / №)
   const labeledMatches = [
     ...cleaned.matchAll(
-      /(?:квитанц\S*|чек|receipt|код\*?|№|no\.?)\s*[:#№-]?\s*([A-ZА-ЯІЇЄ0-9]{4}(?:[\s-]?[A-ZА-ЯІЇЄ0-9]{4}){2,3}|\d{14,20})/gi
+      /(?:квитанц\S*|kвитанц\S*|чек|receipt|код\*?|№|no\.?)\s*[:#№-]?\s*([A-ZА-ЯІЇЄ0-9]{4}(?:[\s-]+[A-ZА-ЯІЇЄ0-9]{4}){2,3}|\d{14,20})/gi
     ),
   ];
   for (const m of labeledMatches) {
-    const code = normalizeCodeCandidate(m[1]);
+    const code = normalizeCodeCandidate(m[1], { allowGroupedDigits: true });
     if (code) return code;
   }
 
+  // 2. Явный формат 4x4 с дефисами (например, А-Банк: 2526-4187-8151-0420)
+  const hyphenated4x4 = [
+    ...cleaned.matchAll(
+      /(?:^|[^A-ZА-ЯІЇЄ0-9])([A-ZА-ЯІЇЄ0-9]{4}\s*-\s*[A-ZА-ЯІЇЄ0-9]{4}\s*-\s*[A-ZА-ЯІЇЄ0-9]{4}\s*-\s*[A-ZА-ЯІЇЄ0-9]{4})(?:[^A-ZА-ЯІЇЄ0-9]|$)/gi
+    ),
+  ];
+  for (const m of hyphenated4x4) {
+    const code = normalizeCodeCandidate(m[1], { allowGroupedDigits: true });
+    if (code) return code;
+  }
+
+  // 3. Любой формат 4x4 с пробелами или дефисами (Monobank / А-Банк)
   const groupedMatches = [
     ...cleaned.matchAll(
-      /(?:^|[^A-ZА-ЯІЇЄ0-9])([A-ZА-ЯІЇЄ0-9]{4}(?:[\s-]?[A-ZА-ЯІЇЄ0-9]{4}){3})(?:[^A-ZА-ЯІЇЄ0-9]|$)/gi
+      /(?:^|[^A-ZА-ЯІЇЄ0-9])([A-ZА-ЯІЇЄ0-9]{4}(?:[\s-]+[A-ZА-ЯІЇЄ0-9]{4}){3})(?:[^A-ZА-ЯІЇЄ0-9]|$)/gi
     ),
   ];
   for (const m of groupedMatches) {
-    const code = normalizeCodeCandidate(m[1]);
+    const code = normalizeCodeCandidate(m[1], { allowGroupedDigits: true });
     if (code) return code;
   }
 
+  // 4. Сплошные 14-20 цифр вне строк с картами/счетами
   const lines = text.split(/\r?\n/);
   const filteredLines = lines.filter((line, idx) => {
     const prev = lines[idx - 1] || "";
@@ -235,7 +296,9 @@ export function extractReceiptCode(text) {
 
 function parseNumberAmount(raw) {
   if (!raw) return null;
-  const num = Number.parseFloat(raw.replace(/[\s\u00A0]/g, "").replace(",", "."));
+  const num = Number.parseFloat(
+    raw.replace(/[\s\u00A0]/g, "").replace(",", ".")
+  );
   if (!Number.isNaN(num) && num > 0 && num < 10_000_000) {
     return num;
   }
@@ -268,7 +331,10 @@ export function extractAmount(text) {
     if (val !== null) return val;
   }
 
-  const lines = mainText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const lines = mainText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
   const hasSumHeader = lines.some((l) => /^сума\s*\(?грн\)?$/i.test(l));
   if (hasSumHeader) {
     for (const l of lines) {
@@ -365,7 +431,10 @@ export function detectBank(text, code = null) {
     senderText.includes("а-банк") ||
     senderText.includes("абанк") ||
     senderText.includes("a-bank") ||
-    senderText.includes("а- банк")
+    senderText.includes("а- банк") ||
+    senderText.includes("акцент-банк") ||
+    lower.includes("кандауров") ||
+    lower.includes("a-bank.com.ua")
   ) {
     return "abank";
   }
@@ -383,13 +452,14 @@ export function parseReceipt(text) {
 export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   const tPrep = Date.now();
   const imgBuf = await prepareForOcrSpace(rawBuffer);
-  const prepMs = Date.now() - tPrep;
+  let prepMs = Date.now() - tPrep;
 
   const tOcr = Date.now();
   const ocrErrors = [];
   let text = "";
   let parsed = { code: null, bank: "unknown", amount: null };
   let usedE1 = false;
+  let usedHighRes = false;
 
   try {
     text = await recognizeViaOcrSpace(imgBuf, "2", 12000, userTag);
@@ -411,8 +481,8 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
         parsed.bank !== "unknown"
           ? parsed.bank
           : parsedE1.bank !== "unknown"
-            ? parsedE1.bank
-            : detectBank(`${text}\n${textE1}`, mergedCode);
+          ? parsedE1.bank
+          : detectBank(`${text}\n${textE1}`, mergedCode);
 
       parsed = {
         code: mergedCode,
@@ -426,6 +496,39 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     }
   }
 
+  // Если код всё ещё не найден (например, мелкий шрифт в модальном окне А-Банка на скриншоте iPhone) —
+  // запускаем High-Res проход (1800px + контраст/резкость)
+  if (!parsed.code) {
+    usedHighRes = true;
+    try {
+      const tHrPrep = Date.now();
+      const hrBuf = await prepareHighContrast(rawBuffer);
+      prepMs += Date.now() - tHrPrep;
+
+      const textHr = await recognizeViaOcrSpace(hrBuf, "2", 12000, userTag);
+      const parsedHr = parseReceipt(textHr);
+      const parsedAll = parseReceipt(`${text}\n${textHr}`);
+
+      const mergedCode = parsedHr.code || parsedAll.code;
+      const mergedBank =
+        parsed.bank !== "unknown"
+          ? parsed.bank
+          : parsedHr.bank !== "unknown"
+          ? parsedHr.bank
+          : detectBank(`${text}\n${textHr}`, mergedCode);
+
+      parsed = {
+        code: mergedCode,
+        bank: mergedBank,
+        amount: parsed.amount ?? parsedHr.amount ?? parsedAll.amount,
+      };
+      text = `${text}\n--- HR-E2 ---\n${textHr}`;
+    } catch (err) {
+      ocrErrors.push(`HR-E2: ${err.message}`);
+      logger.warn(userTag, `OCR HighRes E2 помилка: ${err.message}`);
+    }
+  }
+
   const ocrMs = Date.now() - tOcr;
 
   if (!parsed.code) {
@@ -436,15 +539,25 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     );
   }
 
+  const source = usedHighRes
+    ? "ocr.space (E2+E1+HR)"
+    : usedE1
+    ? "ocr.space (E2+E1)"
+    : "ocr.space (E2)";
+
   return {
     ...parsed,
-    source: usedE1 ? "ocr.space (E2+E1)" : "ocr.space (E2)",
+    source,
     errors: ocrErrors,
     timings: { prepMs, ocrMs },
   };
 }
 
-export async function recognizeReceiptFromPhotoHighRes(rawBuffer, prevCode, userTag = "") {
+export async function recognizeReceiptFromPhotoHighRes(
+  rawBuffer,
+  prevCode,
+  userTag = ""
+) {
   const tPrep = Date.now();
   const imgBuf = await prepareHighContrast(rawBuffer);
   const prepMs = Date.now() - tPrep;
