@@ -87,6 +87,22 @@ async function prepareHighContrast(inputBuffer) {
     .toBuffer();
 }
 
+// Мелкий текст на скриншоте: вырезаем верхнюю часть с "Квитанція № ...", сильно увеличиваем
+async function prepareCodeCrop(inputBuffer) {
+  const rotated = await sharp(inputBuffer).rotate().toBuffer();
+  const meta = await sharp(rotated).metadata();
+  const top = Math.floor(meta.height * 0.12);
+  const height = Math.max(1, Math.floor(meta.height * 0.55));
+  return sharp(rotated)
+    .extract({ left: 0, top, width: meta.width, height })
+    .resize({ width: 2400 })
+    .grayscale()
+    .normalize()
+    .sharpen({ sigma: 1.0 })
+    .jpeg({ quality: 92, mozjpeg: false })
+    .toBuffer();
+}
+
 async function sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -178,23 +194,18 @@ function isFakeWordCode(clean) {
   return false;
 }
 
+// Символы, которые OCR путает с цифрами
+const DIGIT_LOOKALIKE = { O: "0", D: "0", Q: "0", I: "1", L: "1", Z: "2", S: "5", B: "8" };
+
+// Исправляем буквы->цифры ТОЛЬКО если после замены код становится полностью числовым
+// (А-Банк: 2526-4187-8151-0420). Если в коде есть "настоящие" буквы, которые не похожи на цифры
+// (A, P, X, T, M, E, C...) — это буквенно-цифровой код (Monobank), и B/O/D/S/Z/I трогать нельзя.
 function fixMostlyNumericCode(clean) {
   if (clean.startsWith("P24")) return clean;
   if (clean.length !== 16) return clean;
-  const digitCount = (clean.match(/\d/g) || []).length;
-  // Если в 16-символьном коде >= 13 цифр (как в А-Банке: 2526-4187-8151-0420), исправляем OCR-путаницу букв/цифр
-  if (digitCount >= 13) {
-    return clean
-      .replace(/O/g, "0")
-      .replace(/D/g, "0")
-      .replace(/Q/g, "0")
-      .replace(/I/g, "1")
-      .replace(/L/g, "1")
-      .replace(/Z/g, "2")
-      .replace(/S/g, "5")
-      .replace(/B/g, "8");
-  }
-  return clean;
+  const hasRealLetters = [...clean].some((ch) => /[A-Z]/.test(ch) && !(ch in DIGIT_LOOKALIKE));
+  if (hasRealLetters) return clean;
+  return clean.replace(/[A-Z]/g, (ch) => DIGIT_LOOKALIKE[ch] ?? ch);
 }
 
 function normalizeCodeCandidate(raw, { allowGroupedDigits = false } = {}) {
@@ -226,6 +237,32 @@ function normalizeCodeCandidate(raw, { allowGroupedDigits = false } = {}) {
     return clean;
   }
 
+  return null;
+}
+
+// Пары символов, которые OCR путает между собой (используется и в боте для перебора кандидатов)
+export const CONFUSABLE = {
+  "8": ["B"], B: ["8"],
+  "0": ["O", "D"], O: ["0"], D: ["0"],
+  "1": ["I"], I: ["1"],
+  "5": ["S"], S: ["5"],
+  "2": ["Z"], Z: ["2"],
+};
+
+// Запасной разбор: 4 группы по 4 символа, разделители любые (OCR теряет/портит дефисы, вставляет пробелы)
+function looseGroupedCode(text) {
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    if (!/(?:квитанц|kвитанц|kвитанц|№|\bn[eo°º]\b|\bn\s*[º°]|receipt|чек)/i.test(line)) continue;
+    const up = translitCyrToLat(line.replace(/[–—−]/g, "-"));
+    const m = up.match(
+      /([A-Z0-9]{4})[^A-Z0-9\n]{0,3}([A-Z0-9]{4})[^A-Z0-9\n]{0,3}([A-Z0-9]{4})[^A-Z0-9\n]{0,3}([A-Z0-9]{4})(?![A-Z0-9])/
+    );
+    if (m) {
+      const code = normalizeCodeCandidate(m.slice(1, 5).join("-"), { allowGroupedDigits: true });
+      if (code) return code;
+    }
+  }
   return null;
 }
 
@@ -288,10 +325,12 @@ export function extractReceiptCode(text) {
 
   const digits = filteredLines.join(" ").match(/(?:^|\D)(\d{14,20})(?:\D|$)/);
   if (digits?.[1]) {
-    return normalizeCodeCandidate(digits[1]);
+    const c = normalizeCodeCandidate(digits[1]);
+    if (c) return c;
   }
 
-  return null;
+  // 5. Запасной разбор с "кривыми" разделителями
+  return looseGroupedCode(text);
 }
 
 function parseNumberAmount(raw) {
@@ -460,6 +499,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   let parsed = { code: null, bank: "unknown", amount: null };
   let usedE1 = false;
   let usedHighRes = false;
+  let usedCrop = false;
 
   try {
     text = await recognizeViaOcrSpace(imgBuf, "2", 12000, userTag);
@@ -529,6 +569,31 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     }
   }
 
+  // Последний шанс: увеличенный кроп верхней части (мелкий шрифт на скриншоте)
+  if (!parsed.code) {
+    try {
+      const tCrop = Date.now();
+      const cropBuf = await prepareCodeCrop(rawBuffer);
+      prepMs += Date.now() - tCrop;
+
+      const textCrop = await recognizeViaOcrSpace(cropBuf, "2", 12000, userTag);
+      const parsedCrop = parseReceipt(textCrop);
+      const parsedAll = parseReceipt(`${text}\n${textCrop}`);
+      const mergedCode = parsedCrop.code || parsedAll.code;
+
+      parsed = {
+        code: mergedCode,
+        bank: parsed.bank !== "unknown" ? parsed.bank : parsedCrop.bank !== "unknown" ? parsedCrop.bank : detectBank(`${text}\n${textCrop}`, mergedCode),
+        amount: parsed.amount ?? parsedCrop.amount ?? parsedAll.amount,
+      };
+      text = `${text}\n--- CROP-E2 ---\n${textCrop}`;
+      usedCrop = true;
+    } catch (err) {
+      ocrErrors.push(`CROP-E2: ${err.message}`);
+      logger.warn(userTag, `OCR Crop E2 помилка: ${err.message}`);
+    }
+  }
+
   const ocrMs = Date.now() - tOcr;
 
   if (!parsed.code) {
@@ -539,7 +604,9 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     );
   }
 
-  const source = usedHighRes
+  const source = usedCrop
+    ? "ocr.space (E2+E1+HR+CROP)"
+    : usedHighRes
     ? "ocr.space (E2+E1+HR)"
     : usedE1
     ? "ocr.space (E2+E1)"

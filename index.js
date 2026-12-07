@@ -9,6 +9,7 @@ import {
   recognizeReceiptFromPhoto,
   recognizeReceiptFromPhotoHighRes,
   recognizeReceiptFromPdf,
+  CONFUSABLE,
 } from "./ocr.js";
 import {
   verifyOnCheckGov,
@@ -91,6 +92,20 @@ function buildP24FuzzyCandidates(code) {
   return [...candidates].slice(0, 3);
 }
 
+// Monobank / А-Банк и др.: подменяем по одному "похожему" символу (8<->B, 0<->O/D, 1<->I, 5<->S, 2<->Z)
+function buildGenericFuzzyCandidates(code, max = 8) {
+  if (!code || code.startsWith("P24") || code.length !== 16) return [];
+  const out = new Set();
+  for (let i = 0; i < code.length; i++) {
+    for (const alt of CONFUSABLE[code[i]] || []) {
+      out.add(code.slice(0, i) + alt + code.slice(i + 1));
+      if (out.size >= max) return [...out];
+    }
+  }
+  out.delete(code);
+  return [...out];
+}
+
 async function checkWithPrivatFuzzy(code, bankHint, userTag) {
   const cached = getCached(codeGovCache, code);
   if (cached) {
@@ -116,6 +131,19 @@ async function checkWithPrivatFuzzy(code, bankHint, userTag) {
         );
         return { gov: altGov, resolvedCode: candidate };
       }
+    }
+  }
+
+  if (!code.startsWith("P24")) {
+    // Не знайдено — пробуємо варіанти з типовими OCR-підміною символів (8/B, 0/O/D, 1/I, 5/S, 2/Z)
+    const limit = bankHint && bankHint !== "unknown" ? 8 : 2; // без банку кожна перевірка = до 6 запитів
+    for (const candidate of buildGenericFuzzyCandidates(code, limit)) {
+      const altGov = await verifyOnCheckGov(candidate, { bankHint, userTag });
+      if (altGov.found) {
+        logger.info(userTag, `Автовиправлення OCR коду`, `було=${code} стало=${candidate}`);
+        return { gov: altGov, resolvedCode: candidate };
+      }
+      if (/допустима кількість запитів|rate limit|too many requests/i.test(altGov.message || "")) break;
     }
   }
 
