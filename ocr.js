@@ -148,7 +148,40 @@ async function sendOcrRequestWithKey(apiKey, jpegBuffer, engine, timeoutMs) {
   }
 }
 
+// Временные сбои на стороне OCR.space (503/502/500, обрыв сети) — стоит повторить через паузу
+function isTransientOcrError(msg = "") {
+  return /HTTP 5\d\d|fetch failed|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket|network/i.test(
+    msg
+  );
+}
+
+const OCR_RETRY_DELAYS_MS = [700, 2000];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function recognizeViaOcrSpace(
+  jpegBuffer,
+  engine = "2",
+  timeoutMs = 12000,
+  userTag = ""
+) {
+  let lastErr;
+  for (let round = 0; round <= OCR_RETRY_DELAYS_MS.length; round++) {
+    try {
+      return await recognizeViaOcrSpaceOnce(jpegBuffer, engine, timeoutMs, userTag);
+    } catch (err) {
+      lastErr = err;
+      if (!isTransientOcrError(err.message) || round === OCR_RETRY_DELAYS_MS.length) break;
+      logger.warn(
+        userTag,
+        `OCR тимчасова помилка (${err.message}), повтор ${round + 1}/${OCR_RETRY_DELAYS_MS.length} через ${OCR_RETRY_DELAYS_MS[round]}мс`
+      );
+      await sleep(OCR_RETRY_DELAYS_MS[round]);
+    }
+  }
+  throw lastErr;
+}
+
+async function recognizeViaOcrSpaceOnce(
   jpegBuffer,
   engine = "2",
   timeoutMs = 12000,
@@ -422,7 +455,7 @@ export function detectBank(text, code = null) {
     }
 
     if (
-      /(?:отримувач|одержувач|банк отримувача|банк одержувача|рахунок отримувача)/i.test(
+      /(?:отримувач|одержувач|получател|банк\s*отримув|банк\s*одержув|рахунок\s*отримув|рахунок\s*одержув|код\s*отримув|код\s*одержув)/i.test(
         `${prev} ${line}`
       )
     ) {
@@ -434,6 +467,20 @@ export function detectBank(text, code = null) {
 
   const senderText = filteredLines.join("\n").toLowerCase();
 
+  // 1. Власний Рахунок / АТ "ВСТ Банк" (проверяем до Monobank, т.к. получатели часто на Универсал Банк)
+  if (
+    senderText.includes("307123") ||
+    senderText.includes("власний рахунок") ||
+    senderText.includes("власнийрахунок") ||
+    senderText.includes("вст банк") ||
+    senderText.includes("встбанк") ||
+    lower.includes("висоцька") ||
+    lower.includes("курсантська")
+  ) {
+    return "vlasnyirakhunok";
+  }
+
+  // 2. Monobank / Универсал Банк (только по реквизитам отправителя)
   if (
     senderText.includes("322001") ||
     senderText.includes("monobank") ||
@@ -445,6 +492,7 @@ export function detectBank(text, code = null) {
     return "monobank";
   }
 
+  // 3. ПриватБанк
   if (
     senderText.includes("305299") ||
     senderText.includes("приватбанк") ||
@@ -456,15 +504,7 @@ export function detectBank(text, code = null) {
     return "privatbank";
   }
 
-  if (
-    lower.includes("власний рахунок") ||
-    lower.includes("власнийрахунок") ||
-    lower.includes("вст банк") ||
-    senderText.includes("307123")
-  ) {
-    return "vlasnyirakhunok";
-  }
-
+  // 4. А-Банк
   if (
     senderText.includes("307770") ||
     senderText.includes("а-банк") ||
@@ -500,9 +540,12 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   let usedE1 = false;
   let usedHighRes = false;
   let usedCrop = false;
+  let okCalls = 0;
+  const ocrDown = () => okCalls === 0 && ocrErrors.length >= 2; // E2 и E1 оба упали — сервис недоступен, не долбим дальше
 
   try {
     text = await recognizeViaOcrSpace(imgBuf, "2", 12000, userTag);
+    okCalls++;
     parsed = parseReceipt(text);
   } catch (err) {
     ocrErrors.push(`E2: ${err.message}`);
@@ -513,6 +556,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     usedE1 = true;
     try {
       const textE1 = await recognizeViaOcrSpace(imgBuf, "1", 12000, userTag);
+      okCalls++;
       const parsedE1 = parseReceipt(textE1);
       const parsedBoth = parseReceipt(`${text}\n${textE1}`);
 
@@ -538,7 +582,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
 
   // Если код всё ещё не найден (например, мелкий шрифт в модальном окне А-Банка на скриншоте iPhone) —
   // запускаем High-Res проход (1800px + контраст/резкость)
-  if (!parsed.code) {
+  if (!parsed.code && !ocrDown()) {
     usedHighRes = true;
     try {
       const tHrPrep = Date.now();
@@ -546,6 +590,7 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
       prepMs += Date.now() - tHrPrep;
 
       const textHr = await recognizeViaOcrSpace(hrBuf, "2", 12000, userTag);
+      okCalls++;
       const parsedHr = parseReceipt(textHr);
       const parsedAll = parseReceipt(`${text}\n${textHr}`);
 
@@ -570,13 +615,14 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
   }
 
   // Последний шанс: увеличенный кроп верхней части (мелкий шрифт на скриншоте)
-  if (!parsed.code) {
+  if (!parsed.code && !ocrDown()) {
     try {
       const tCrop = Date.now();
       const cropBuf = await prepareCodeCrop(rawBuffer);
       prepMs += Date.now() - tCrop;
 
       const textCrop = await recognizeViaOcrSpace(cropBuf, "2", 12000, userTag);
+      okCalls++;
       const parsedCrop = parseReceipt(textCrop);
       const parsedAll = parseReceipt(`${text}\n${textCrop}`);
       const mergedCode = parsedCrop.code || parsedAll.code;
@@ -616,6 +662,8 @@ export async function recognizeReceiptFromPhoto(rawBuffer, userTag = "") {
     ...parsed,
     source,
     errors: ocrErrors,
+    // true — OCR.space не ответил ни разу (503/сеть): это не вина скриншота
+    unavailable: !parsed.code && okCalls === 0 && ocrErrors.length > 0,
     timings: { prepMs, ocrMs },
   };
 }

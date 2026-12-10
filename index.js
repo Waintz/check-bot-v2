@@ -11,6 +11,7 @@ import {
   recognizeReceiptFromPdf,
   CONFUSABLE,
 } from "./ocr.js";
+import { recognizeReceiptLocal, warmupLocalOcr, closeLocalOcr } from "./ocrLocal.js";
 import {
   verifyOnCheckGov,
   getPrivatPdfBuffer,
@@ -106,7 +107,7 @@ function buildGenericFuzzyCandidates(code, max = 8) {
   return [...out];
 }
 
-async function checkWithPrivatFuzzy(code, bankHint, userTag) {
+async function checkWithPrivatFuzzy(code, bankHint, userTag, shouldStop = null) {
   const cached = getCached(codeGovCache, code);
   if (cached) {
     return { gov: { ...cached, durationMs: 0 }, resolvedCode: code };
@@ -119,6 +120,7 @@ async function checkWithPrivatFuzzy(code, bankHint, userTag) {
 
   if (code.startsWith("P24A")) {
     for (const candidate of buildP24FuzzyCandidates(code)) {
+      if (shouldStop?.()) break;
       const altGov = await verifyOnCheckGov(candidate, {
         bankHint: "privatbank",
         userTag,
@@ -138,6 +140,7 @@ async function checkWithPrivatFuzzy(code, bankHint, userTag) {
     // Не знайдено — пробуємо варіанти з типовими OCR-підміною символів (8/B, 0/O/D, 1/I, 5/S, 2/Z)
     const limit = bankHint && bankHint !== "unknown" ? 8 : 2; // без банку кожна перевірка = до 6 запитів
     for (const candidate of buildGenericFuzzyCandidates(code, limit)) {
+      if (shouldStop?.()) break;
       const altGov = await verifyOnCheckGov(candidate, { bankHint, userTag });
       if (altGov.found) {
         logger.info(userTag, `Автовиправлення OCR коду`, `було=${code} стало=${candidate}`);
@@ -148,6 +151,79 @@ async function checkWithPrivatFuzzy(code, bankHint, userTag) {
   }
 
   return { gov, resolvedCode: code };
+}
+
+// Параллельный запуск двух OCR (OCR.space + локальный tesseract.js).
+// Каждый движок, найдя код, сразу проверяет его на check.gov.ua. Побеждает первый, чей код ПОДТВЕРДИЛСЯ.
+// Если не подтвердился ни один — берём лучший доступный результат (OCR.space в приоритете).
+async function recognizePhotoRace(buffer, userTag) {
+  let finished = false;
+  const shouldStop = () => finished;
+  const inflight = new Map(); // чтобы одинаковый код от двух движков проверялся один раз
+
+  const verifyOnce = (code, bank) => {
+    const key = `${code}|${bank}`;
+    if (!inflight.has(key)) {
+      inflight.set(key, checkWithPrivatFuzzy(code, bank, userTag, shouldStop));
+    }
+    return inflight.get(key);
+  };
+
+  const runEngine = async (name, recognize) => {
+    let ocr;
+    try {
+      ocr = await recognize();
+    } catch (err) {
+      logger.warn(userTag, `OCR ${name} впав: ${err.message}`);
+      return { name, ocr: null, gov: null, failed: true };
+    }
+    if (!ocr?.code || finished) return { name, ocr, gov: null };
+
+    try {
+      const { gov, resolvedCode } = await verifyOnce(ocr.code, ocr.bank);
+      const fixed = resolvedCode !== ocr.code ? { ...ocr, code: resolvedCode } : ocr;
+      logger.info(userTag, `Гонка OCR: ${name}`, `код=${fixed.code} found=${gov.found}`);
+      return { name, ocr: fixed, gov };
+    } catch (err) {
+      logger.warn(userTag, `Перевірка коду (${name}) впала: ${err.message}`);
+      return { name, ocr, gov: null };
+    }
+  };
+
+  const tasks = [
+    runEngine("ocr.space", () => recognizeReceiptFromPhoto(buffer, userTag)),
+    runEngine("tesseract", () => recognizeReceiptLocal(buffer, userTag, shouldStop)),
+  ];
+
+  const outcome = await new Promise((resolve) => {
+    const results = [];
+    let pending = tasks.length;
+    tasks.forEach((t, i) => {
+      t.then((r) => {
+        results[i] = r;
+        if (r.gov?.found) resolve({ winner: r, results });
+      }).finally(() => {
+        if (--pending === 0) resolve({ winner: null, results });
+      });
+    });
+  });
+
+  finished = true;
+  const [space, local] = outcome.results;
+
+  if (outcome.winner) {
+    return { ocr: outcome.winner.ocr, gov: outcome.winner.gov, engine: outcome.winner.name };
+  }
+
+  // никто не подтвердил: берём результат с кодом (OCR.space приоритетнее), иначе — что есть
+  const pick = [space, local].find((r) => r?.ocr?.code) || space || local;
+  const base = pick?.ocr || space?.ocr || local?.ocr || { code: null, bank: "unknown", amount: null, source: "none", errors: [], timings: { prepMs: 0, ocrMs: 0 } };
+  const ocr = {
+    ...base,
+    // «сервис недоступен» только если OCR.space не ответил, а локальный тоже не сработал
+    unavailable: Boolean(space?.ocr?.unavailable || space?.failed) && Boolean(!local?.ocr || local.ocr.failed),
+  };
+  return { ocr, gov: pick?.gov || null, engine: pick?.name || null };
 }
 
 async function downloadTelegramFile(ctx, fileId) {
@@ -219,13 +295,16 @@ async function handleReceiptPipeline(ctx, { type, buffer, statusMsg, tStart }) {
   const fileHash = crypto.createHash("sha1").update(buffer).digest("hex");
   let ocr = getCached(fileOcrCache, fileHash);
 
+  let raceGov = null;
+
   if (ocr) {
     ocr = { ...ocr, source: `${ocr.source} [cache]`, timings: { prepMs: 0, ocrMs: 0 } };
+  } else if (type === "pdf") {
+    ocr = await recognizeReceiptFromPdf(buffer);
   } else {
-    ocr =
-      type === "pdf"
-        ? await recognizeReceiptFromPdf(buffer)
-        : await recognizeReceiptFromPhoto(buffer, userTag);
+    const race = await recognizePhotoRace(buffer, userTag);
+    ocr = race.ocr;
+    raceGov = race.gov; // уже проверенный на check.gov.ua результат (если есть)
   }
 
   logger.info(
@@ -238,7 +317,14 @@ async function handleReceiptPipeline(ctx, { type, buffer, statusMsg, tStart }) {
 
   if (!ocr.code) {
     const totalMs = Date.now() - tStart;
-    const noCodeHtml = formatNoCodeMessage(ocr, totalMs);
+    const noCodeHtml = ocr.unavailable
+      ? [
+          "⚠️ <b>Сервіс розпізнавання тимчасово недоступний</b>",
+          "",
+          "Це не проблема вашого скріншоту — спробуйте надіслати його ще раз через хвилину.",
+          `⏱ <i>Час обробки: ${totalMs} мс</i>`,
+        ].join("\n")
+      : formatNoCodeMessage(ocr, totalMs);
     await safeEditHtml(targetChatId, targetMessageId, noCodeHtml);
     logOutgoingToDebugBot({
       from: ctx.from,
@@ -249,9 +335,16 @@ async function handleReceiptPipeline(ctx, { type, buffer, statusMsg, tStart }) {
     return;
   }
 
-  let { gov, resolvedCode } = await checkWithPrivatFuzzy(ocr.code, ocr.bank, userTag);
-  if (resolvedCode !== ocr.code) {
-    ocr = { ...ocr, code: resolvedCode };
+  let gov;
+  if (raceGov) {
+    // код уже проверен внутри гонки OCR — повторно не ходим на check.gov.ua
+    gov = raceGov;
+  } else {
+    const checked = await checkWithPrivatFuzzy(ocr.code, ocr.bank, userTag);
+    gov = checked.gov;
+    if (checked.resolvedCode !== ocr.code) {
+      ocr = { ...ocr, code: checked.resolvedCode };
+    }
   }
 
   // Если на фото не нашли — быстрый HighRes OCR + повторная fuzzy-проверка нового кода
@@ -648,6 +741,7 @@ bot.on("message", async (ctx) => {
 process.once("SIGINT", async () => {
   logger.info("SYSTEM", "Зупинка бота (SIGINT)...");
   clearInterval(tgKeepAlive);
+  await closeLocalOcr();
   await closeBrowser();
   process.exit(0);
 });
@@ -655,12 +749,14 @@ process.once("SIGINT", async () => {
 process.once("SIGTERM", async () => {
   logger.info("SYSTEM", "Зупинка бота (SIGTERM)...");
   clearInterval(tgKeepAlive);
+  await closeLocalOcr();
   await closeBrowser();
   process.exit(0);
 });
 
 logger.info("SYSTEM", "Прогрів браузера для check.gov.ua та privatbank.ua...");
 await warmupBrowsers();
+warmupLocalOcr(); // не блокируем старт: воркер tesseract поднимается в фоне
 
 bot.start();
 logger.info("SYSTEM", "check-bot-v2 запущено");
